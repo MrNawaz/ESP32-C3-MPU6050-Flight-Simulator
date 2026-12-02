@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MPU6050 city flight simulator</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#bcd0e0;font-family:system-ui,Segoe UI,sans-serif}
+canvas{display:block}
+#hud{position:fixed;left:12px;top:12px;color:#fff;background:rgba(20,30,45,.66);padding:10px 12px;border-radius:8px;font-size:14px;line-height:1.5;max-width:290px}
+#hud b{font-weight:600}
+#hud button{margin:6px 6px 0 0;padding:6px 10px;border:0;border-radius:6px;background:#2f8f5b;color:#fff;font-size:13px;cursor:pointer}
+#hud button.alt{background:#46546b}
+#hud button:focus-visible{outline:2px solid #fff;outline-offset:2px}
+#hint{opacity:.8;font-size:12px;margin-top:6px}
+#msg{position:fixed;inset:0;display:none;align-items:center;justify-content:center;flex-direction:column;color:#fff;background:rgba(120,20,20,.45);font-size:54px;font-weight:700;text-shadow:0 2px 8px #000;cursor:pointer}
+#msg small{font-size:20px;font-weight:400;margin-top:8px}
+</style>
+</head>
+<body>
+<div id="hud">
+  <div><b id="stat">Keyboard mode</b></div>
+  <div id="info">Distance 0 m</div>
+  <button id="conn">Connect board</button><button id="cal" class="alt">Calibrate (C)</button>
+  <button id="ip" class="alt">Pitch: normal (I)</button><button id="ir" class="alt">Roll: normal (O)</button>
+  <div id="hint">Keys: arrows or WASD to fly, R to restart. With the board: hold it level and press C.</div>
+</div>
+<div id="msg">Crashed<small>Press R or click to fly again</small></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const B = 60, R = 8, SPEED = 45;   // block size, chunk radius, forward speed (units/s)
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+// ---------- renderer / scene ----------
+const renderer = new THREE.WebGLRenderer({antialias: true});
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+document.body.appendChild(renderer.domElement);
+const SKY = 0xbcd0e0;
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(SKY);
+scene.fog = new THREE.Fog(SKY, 120, 480);
+const camera = new THREE.PerspectiveCamera(65, innerWidth / innerHeight, 0.5, 700);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x667788, 0.95));
+const sun = new THREE.DirectionalLight(0xffffff, 0.8);
+sun.position.set(80, 150, 60);
+scene.add(sun);
+
+// ---------- textures and materials ----------
+function winTex(base, win) {
+  const c = document.createElement('canvas'); c.width = c.height = 64;
+  const x = c.getContext('2d');
+  x.fillStyle = base; x.fillRect(0, 0, 64, 64);
+  x.fillStyle = win;
+  for (const a of [6, 38]) for (const b of [6, 38]) x.fillRect(a, b, 20, 20);
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.anisotropy = 4;
+  return t;
+}
+const bmats = [['#d9783a', '#6fa8dc'], ['#8a97ad', '#4c6a92'], ['#c9b99a', '#5b87b5'], ['#6e7b91', '#9ec5e8']]
+  .map(([b, w]) => new THREE.MeshLambertMaterial({map: winTex(b, w)}));
+const parkMat = new THREE.MeshLambertMaterial({color: 0x6fae4c});
+
+// ground: one tile = one city block with the road cross at its centre
+const gc = document.createElement('canvas'); gc.width = gc.height = 256;
+const g2 = gc.getContext('2d');
+g2.fillStyle = '#a9a9a4'; g2.fillRect(0, 0, 256, 256);
+g2.fillStyle = '#38383d'; g2.fillRect(94, 0, 68, 256); g2.fillRect(0, 94, 256, 68);
+g2.fillStyle = '#e8c53a';
+for (let i = 0; i < 256; i += 32) { g2.fillRect(126, i, 4, 16); g2.fillRect(i, 126, 16, 4); }
+const gtex = new THREE.CanvasTexture(gc);
+gtex.wrapS = gtex.wrapT = THREE.RepeatWrapping; gtex.repeat.set(35, 35); gtex.anisotropy = 8;
+const ggeo = new THREE.PlaneGeometry(35 * B, 35 * B); ggeo.rotateX(-Math.PI / 2);
+const ground = new THREE.Mesh(ggeo, new THREE.MeshLambertMaterial({map: gtex}));
+scene.add(ground);
+
+// ---------- endless city ----------
+function hash(x, z) {
+  let h = Math.imul(x, 374761393) ^ Math.imul(z, 668265263);
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+const chunks = new Map();
+function makeChunk(gx, gz) {
+  const g = new THREE.Group();
+  let box = null;
+  const a = hash(gx, gz), b = hash(gx + 91, gz - 47), c = hash(gx - 13, gz + 29), d = hash(gx + 7, gz + 5);
+  const cx = (gx + 0.5) * B, cz = (gz + 0.5) * B;
+  if (a < 0.12) {
+    const p = new THREE.Mesh(new THREE.PlaneGeometry(44, 44), parkMat);
+    p.rotation.x = -Math.PI / 2; p.position.set(cx, 0.3, cz); g.add(p);
+  } else {
+    const w = 24 + b * 16, dd = 24 + c * 16, h = 22 + Math.pow(d, 1.6) * 100;
+    const geo = new THREE.BoxGeometry(w, h, dd);
+    const uv = geo.attributes.uv, fu = [dd, dd, w, w, w, w], fv = [h, h, dd, dd, h, h];
+    for (let f = 0; f < 6; f++) for (let i = 0; i < 4; i++) {
+      const k = f * 4 + i;
+      uv.setXY(k, uv.getX(k) * fu[f] / 16, uv.getY(k) * fv[f] / 16);
+    }
+    const m = new THREE.Mesh(geo, bmats[clamp(Math.floor((a - 0.12) / 0.88 * 4), 0, 3)]);
+    m.position.set(cx, h / 2, cz); g.add(m);
+    box = {x0: cx - w / 2, x1: cx + w / 2, z0: cz - dd / 2, z1: cz + dd / 2, h};
+  }
+  scene.add(g);
+  chunks.set(gx + ',' + gz, {g, box});
+}
+function updateChunks() {
+  const pcx = Math.floor(pos.x / B), pcz = Math.floor(pos.z / B);
+  for (let x = pcx - R; x <= pcx + R; x++)
+    for (let z = pcz - R; z <= pcz + R; z++)
+      if (!chunks.has(x + ',' + z)) makeChunk(x, z);
+  for (const [k, c] of chunks) {
+    const [x, z] = k.split(',').map(Number);
+    if (Math.abs(x - pcx) > R + 1 || Math.abs(z - pcz) > R + 1) {
+      scene.remove(c.g);
+      c.g.traverse(o => { if (o.geometry) o.geometry.dispose(); });
+      chunks.delete(k);
+    }
+  }
+}
+function hitsBuilding() {
+  const cx = Math.floor(pos.x / B), cz = Math.floor(pos.z / B), r = 3;
+  for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) {
+    const c = chunks.get((cx + dx) + ',' + (cz + dz));
+    if (!c || !c.box) continue;
+    const b = c.box;
+    if (pos.x > b.x0 - r && pos.x < b.x1 + r && pos.z > b.z0 - r && pos.z < b.z1 + r && pos.y < b.h + r) return true;
+  }
+  return pos.y < 2;
+}
+
+// ---------- the plane ----------
+const plane = new THREE.Group();
+plane.rotation.order = 'YXZ';
+const white = new THREE.MeshLambertMaterial({color: 0xf2f2f2});
+const red = new THREE.MeshLambertMaterial({color: 0xd32f2f});
+function part(w, h, d, m, x, y, z) {
+  const o = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), m);
+  o.position.set(x, y, z); plane.add(o); return o;
+}
+part(1.2, 1.2, 7, white, 0, 0, 0);
+part(1.3, 1.3, 1.4, red, 0, 0, -3.6);
+part(13, 0.3, 2.2, white, 0, 0.1, -0.4);
+part(0.9, 0.32, 2.22, red, 5.9, 0.1, -0.4);
+part(0.9, 0.32, 2.22, red, -5.9, 0.1, -0.4);
+part(4.5, 0.2, 1.3, white, 0, 0.2, 3.1);
+part(0.2, 1.8, 1.5, red, 0, 1.1, 3.1);
+const prop = part(0.2, 3.2, 0.12, red, 0, 0, -4.4);
+plane.scale.setScalar(1.3);
+scene.add(plane);
+
+// ---------- input: board over Web Serial, keyboard as fallback ----------
+let rawRoll = 0, rawPitch = 0, offR = 0, offP = 0, lastData = -9999, firstSample = true;
+let invP = false, invR = false;
+try { invP = localStorage.getItem('invP') === '1'; invR = localStorage.getItem('invR') === '1'; } catch (e) {}
+const keys = {};
+
+function refreshButtons() {
+  $('ip').textContent = 'Pitch: ' + (invP ? 'inverted' : 'normal') + ' (I)';
+  $('ir').textContent = 'Roll: ' + (invR ? 'inverted' : 'normal') + ' (O)';
+}
+function toggle(which) {
+  if (which === 'p') invP = !invP; else invR = !invR;
+  try { localStorage.setItem('invP', invP ? '1' : '0'); localStorage.setItem('invR', invR ? '1' : '0'); } catch (e) {}
+  refreshButtons();
+}
+function calibrate() { offR = rawRoll; offP = rawPitch; }
+
+let serialStatus = '';
+async function connect() {
+  if (!('serial' in navigator)) { serialStatus = 'Web Serial needs Chrome or Edge'; return; }
+  try {
+    const port = await navigator.serial.requestPort();
+    await port.open({baudRate: 115200});
+    serialStatus = 'Board connected';
+    firstSample = true;
+    const dec = new TextDecoderStream();
+    port.readable.pipeTo(dec.writable);
+    const reader = dec.readable.getReader();
+    let buf = '';
+    for (;;) {
+      const {value, done} = await reader.read();
+      if (done) break;
+      buf += value;
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const p = buf.slice(0, i).trim().split(',');
+        buf = buf.slice(i + 1);
+        if (p.length !== 2) continue;
+        const r = parseFloat(p[0]), q = parseFloat(p[1]);
+        if (isNaN(r) || isNaN(q)) continue;
+        rawRoll = r; rawPitch = q; lastData = performance.now();
+        if (firstSample) { calibrate(); firstSample = false; }
+      }
+    }
+    serialStatus = 'Board disconnected';
+  } catch (e) {
+    serialStatus = 'Connect failed: ' + (e.message || e);
+  }
+}
+const shaped = a => Math.abs(a) <= 3 ? 0 : (a > 0 ? a - 3 : a + 3);
+
+// ---------- game state ----------
+const pos = new THREE.Vector3(0, 60, 0);
+let heading = 0, bank = 0, pitch = 0, dist = 0, best = 0, crashed = false;
+function reset() {
+  pos.set(0, 60, 0); heading = bank = pitch = dist = 0; crashed = false;
+  $('msg').style.display = 'none';
+  camera.position.set(0, 66, 16);
+}
+reset();
+
+addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.code.startsWith('Arrow') || e.code === 'Space') e.preventDefault();
+  if (e.code === 'KeyC') calibrate();
+  if (e.code === 'KeyI') toggle('p');
+  if (e.code === 'KeyO') toggle('r');
+  if (e.code === 'KeyR' || (e.code === 'Space' && crashed)) reset();
+});
+addEventListener('keyup', e => { keys[e.code] = false; });
+$('conn').onclick = connect;
+$('cal').onclick = calibrate;
+$('ip').onclick = () => toggle('p');
+$('ir').onclick = () => toggle('r');
+$('msg').onclick = reset;
+addEventListener('resize', () => {
+  renderer.setSize(innerWidth, innerHeight);
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+});
+refreshButtons();
+
+// ---------- main loop ----------
+let lastT = performance.now();
+function frame(t) {
+  const dt = Math.min((t - lastT) / 1000, 0.05); lastT = t;
+  const sensorOk = t - lastData < 1000;
+  let pIn, rIn;
+  if (sensorOk) {
+    pIn = shaped(rawPitch - offP); rIn = shaped(rawRoll - offR);
+  } else {
+    pIn = 25 * ((keys.ArrowUp || keys.KeyW ? 1 : 0) - (keys.ArrowDown || keys.KeyS ? 1 : 0));
+    rIn = 25 * ((keys.ArrowRight || keys.KeyD ? 1 : 0) - (keys.ArrowLeft || keys.KeyA ? 1 : 0));
+  }
+  if (invP) pIn = -pIn;
+  if (invR) rIn = -rIn;
+
+  let fx = -Math.sin(heading), fz = -Math.cos(heading);
+  if (!crashed) {
+    const k = 1 - Math.exp(-8 * dt);
+    pitch += (clamp(pIn, -35, 35) * Math.PI / 180 - pitch) * k;
+    bank += (clamp(rIn, -60, 60) * Math.PI / 180 - bank) * k;
+    heading -= Math.sin(bank) * 1.1 * dt;          // banking turns the plane
+    fx = -Math.sin(heading); fz = -Math.cos(heading);
+    const hs = SPEED * Math.cos(pitch);
+    pos.x += fx * hs * dt; pos.z += fz * hs * dt;
+    pos.y = Math.min(pos.y + Math.sin(pitch) * SPEED * dt, 260);
+    dist += hs * dt;
+    updateChunks();
+    if (hitsBuilding()) {
+      crashed = true; best = Math.max(best, dist);
+      $('msg').style.display = 'flex';
+    }
+  }
+
+  plane.position.copy(pos);
+  plane.rotation.set(pitch, heading, -bank);
+  prop.rotation.z += dt * 40;
+  ground.position.set(Math.round(pos.x / B) * B, 0, Math.round(pos.z / B) * B);
+
+  const target = new THREE.Vector3(pos.x - fx * 16, pos.y + 6, pos.z - fz * 16);
+  camera.position.lerp(target, 1 - Math.exp(-5 * dt));
+  camera.position.y = Math.max(camera.position.y, 2);
+  camera.lookAt(pos.x + fx * 12, pos.y + 2, pos.z + fz * 12);
+
+  $('stat').textContent = sensorOk ? serialStatus || 'Board connected' : (serialStatus || 'Keyboard mode');
+  $('info').textContent = 'Distance ' + Math.floor(dist) + ' m   Best ' + Math.floor(best) + ' m   Altitude ' + Math.floor(pos.y) + ' m'
+    + (sensorOk ? '   roll ' + rawRoll.toFixed(0) + ' pitch ' + rawPitch.toFixed(0) : '');
+  renderer.render(scene, camera);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
